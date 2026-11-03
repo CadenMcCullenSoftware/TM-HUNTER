@@ -1,5 +1,6 @@
 """TM-HUNTER: SHA-256 IOC scanning, approved quarantine and restore."""
 import argparse
+from tm_platform_policy import require_linux_mutation
 import hashlib
 import json
 import os
@@ -67,13 +68,14 @@ def scan(target, hashes, vault):
 class Vault:
     def __init__(self, location):
         self.root = Path(location).expanduser().resolve()
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
     def audit(self, action, ident):
+        require_linux_mutation()
         with open(self.root/'audit.jsonl', 'a', encoding='utf-8') as stream:
             stream.write(json.dumps({'time': datetime.now(timezone.utc).isoformat(), 'action': action, 'id': ident}) + '\n')
             stream.flush()
             os.fsync(stream.fileno())
     def quarantine(self, filename, expected):
+        require_linux_mutation()
         path = regular(filename)
         expected = expected.lower()
         if path.is_relative_to(self.root):
@@ -83,6 +85,7 @@ class Vault:
         before = path.stat()
         ident = uuid.uuid4().hex
         entry = self.root/ident
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         entry.mkdir(mode=0o700)
         payload = entry/'payload.bin'
         with open(path, 'rb') as src, open(payload, 'xb') as dst:
@@ -103,6 +106,7 @@ class Vault:
     def entries(self):
         return [json.loads(p.read_text(encoding='utf-8')) for p in sorted(self.root.glob('*/record.json'))]
     def restore(self, ident):
+        require_linux_mutation()
         if len(ident) != 32 or any(c not in '0123456789abcdef' for c in ident):
             raise ValueError('Invalid entry ID')
         entry = self.root/ident
@@ -259,6 +263,8 @@ def main():
             return 2 if result['errors'] else 0
         if args.command in ('quarantine', 'restore') and not args.approve:
             parser.error('State-changing operations require --approve')
+        if args.command in ('quarantine', 'restore'):
+            require_linux_mutation()
         vault = Vault(args.vault)
         if args.command == 'quarantine':
             result = vault.quarantine(args.file, args.sha256)
