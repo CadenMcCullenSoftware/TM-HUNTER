@@ -1,0 +1,94 @@
+name: Build Kali executable
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tm_hunter.py'
+      - 'tm_platform_policy.py'
+      - 'test_tm_hunter.py'
+      - 'test_platform_policy.py'
+      - '.github/workflows/build-kali.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: kalilinux/kali-rolling
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install Kali build prerequisites
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git python3 python3-venv python3-tk binutils tar gzip
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Create isolated build environment
+        run: |
+          set -euo pipefail
+          python3 -m venv /opt/tmh-build
+          /opt/tmh-build/bin/python -m pip install --upgrade pip
+          /opt/tmh-build/bin/python -m pip install pyinstaller
+      - name: Record environment and check source
+        run: |
+          set -euo pipefail
+          mkdir -p build-info
+          printf '%s\n' "$GITHUB_SHA" > build-info/source-commit.txt
+          cat /etc/os-release > build-info/os-release.txt
+          uname -a > build-info/kernel.txt
+          /opt/tmh-build/bin/python --version > build-info/python-version.txt
+          /opt/tmh-build/bin/python -m pip freeze > build-info/python-packages.txt
+          dpkg-query -W > build-info/system-packages.txt
+          /opt/tmh-build/bin/python -m py_compile tm_hunter.py tm_platform_policy.py test_tm_hunter.py test_platform_policy.py
+          /opt/tmh-build/bin/python -c 'import tkinter; print(tkinter.TkVersion)' > build-info/tk-version.txt
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          /opt/tmh-build/bin/python -m unittest -v test_platform_policy test_tm_hunter 2>&1 | tee build-info/unit-tests.txt
+      - name: Build executable bundle
+        run: |
+          set -euo pipefail
+          /opt/tmh-build/bin/python -m PyInstaller --clean --noconfirm --onedir --name tm-hunter tm_hunter.py
+      - name: Smoke-test packaged CLI
+        run: |
+          set -euo pipefail
+          ./dist/tm-hunter/tm-hunter --help > build-info/cli-help.txt
+          mkdir -p build-demo
+          printf '%s\n' 'TM-HUNTER harmless build fixture' > build-demo/fixture.txt
+          /opt/tmh-build/bin/python -c 'import hashlib,json,pathlib; p=pathlib.Path("build-demo/fixture.txt"); pathlib.Path("build-demo/iocs.json").write_text(json.dumps({"sha256":[hashlib.sha256(p.read_bytes()).hexdigest()]}),encoding="utf-8")'
+          ./dist/tm-hunter/tm-hunter scan build-demo --iocs build-demo/iocs.json --report build-info/scan-report.json > build-info/scan-output.txt
+          /opt/tmh-build/bin/python -c 'import json,pathlib; r=json.loads(pathlib.Path("build-info/scan-report.json").read_text()); assert not r["errors"],r; assert len(r["matches"])==1,r; assert pathlib.Path(r["matches"][0]["path"]).name=="fixture.txt",r'
+      - name: Package artifact and checksum
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          tar -czf release/TM-HUNTER-kali-x86_64.tar.gz -C dist tm-hunter -C "$GITHUB_WORKSPACE" build-info
+          cd release
+          sha256sum TM-HUNTER-kali-x86_64.tar.gz > SHA256SUMS
+      - name: Upload executable bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: tm-hunter-kali-x86_64-${{ github.sha }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tm-hunter-kali-build-info-${{ github.run_id }}
+          path: build-info/
+          if-no-files-found: warn
+          retention-days: 14
